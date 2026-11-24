@@ -606,12 +606,14 @@ class CommandSheet: NSView {
                                 width: width - 2 * pillInset, height: pillTextHeight)
         let textWidth = max(0, (batch.isHidden ? right : batch.frame.minX - 8) - textX)
         let lockWidth: CGFloat = 10
+        let idealCapsuleWidth = fittingWidth(privateText, height: pillTextHeight) + lockWidth + 3 + 2 * 7
+        let minHostWidth = min(40, textWidth * 0.4)
         let capsuleWidth = privateCapsule.isHidden ? 0
-            : min(fittingWidth(privateText, height: pillTextHeight) + lockWidth + 3 + 2 * 7, textWidth)
-        let capsuleGap: CGFloat = min(6, textWidth - capsuleWidth)
+            : min(idealCapsuleWidth, max(0, textWidth - minHostWidth - 6))
+        let capsuleGap: CGFloat = capsuleWidth > 0 ? min(6, max(0, textWidth - capsuleWidth)) : 0
         let hostHeight = min(17, height)
         let hostWidth = capsuleWidth == 0 ? textWidth
-            : min(fittingWidth(host, height: hostHeight), textWidth - capsuleWidth - capsuleGap)
+            : min(fittingWidth(host, height: hostHeight), max(0, textWidth - capsuleWidth - capsuleGap))
         let showsSuffix = !suffix.isHidden && height >= 34
         host.frame = NSRect(x: textX, y: showsSuffix ? (height - 34) / 2 + 18 : (height - hostHeight) / 2,
                             width: hostWidth, height: hostHeight)

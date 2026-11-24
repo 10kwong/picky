@@ -78,9 +78,16 @@ private struct PickyRulesView: View {
                                     .accessibilityHidden(true)
                             }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(summary(rule))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                HStack(spacing: 4) {
+                                    Text(patternLabel(rule))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("→ \(browserName(for: rule.browserID))")
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
                                 if let detail = detail(rule) {
                                     Text(detail)
                                         .font(.caption.monospaced())
@@ -91,6 +98,7 @@ private struct PickyRulesView: View {
                             }
                         }
                         .opacity(rule.enabled ? 1 : 0.5)
+                        .help(summary(rule))
                         Spacer()
                         Button {
                             store.rules.removeAll { $0.id == rule.id }
@@ -109,12 +117,23 @@ private struct PickyRulesView: View {
             .accessibilityLabel("Rules")
             .overlay {
                 if store.rules.isEmpty {
-                    Text("No rules. Every link shows the picker.").foregroundStyle(.secondary)
+                    VStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.title3)
+                            .foregroundStyle(.tertiary)
+                        Text("No routing rules")
+                            .font(.subheadline.weight(.medium))
+                        Text("Every link opens the picker until you add a rule.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
                 }
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("New Rule").font(.headline)
+                Text("New rule").font(.headline)
                 Picker("Match", selection: $kind) {
                     Text("Host suffix").tag(Rule.Kind.hostSuffix)
                     Text("Regex").tag(Rule.Kind.regex)
@@ -125,7 +144,7 @@ private struct PickyRulesView: View {
                 HStack(spacing: 6) {
                     TextField("Source app bundle ID (blank = any app)", text: $source)
                     Menu {
-                        Button("Any App") { source = "" }
+                        Button("Any app") { source = "" }
                         if !runningApps.isEmpty {
                             Divider()
                             ForEach(runningApps) { app in
@@ -150,7 +169,7 @@ private struct PickyRulesView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    Button("Add", action: add)
+                    Button("Add rule", action: add)
                         .buttonStyle(TactileButtonStyle(prominent: true))
                         .keyboardShortcut(.defaultAction)
                         .disabled(preferences.browsers.isEmpty)
@@ -240,12 +259,18 @@ private struct PickyRulesView: View {
         error = nil
     }
 
-    private func summary(_ rule: Rule) -> String {
+    private func patternLabel(_ rule: Rule) -> String {
         let match = rule.kind == .hostSuffix ? rule.pattern : "regex"
         let app = rule.sourceBundleID.map { appName(forBundleID: $0) + " + " } ?? ""
-        let browser = preferences.browsers.first { $0.id == rule.browserID }?.name
-            ?? appName(forBundleID: rule.browserID)
-        return "\(app)\(match) → \(browser)"
+        return "\(app)\(match)"
+    }
+
+    private func browserName(for bundleID: String) -> String {
+        preferences.browsers.first { $0.id == bundleID }?.name ?? appName(forBundleID: bundleID)
+    }
+
+    private func summary(_ rule: Rule) -> String {
+        "\(patternLabel(rule)) → \(browserName(for: rule.browserID))"
     }
 
     private func detail(_ rule: Rule) -> String? {

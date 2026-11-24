@@ -195,7 +195,7 @@ private struct DefaultBrowserStatus: Equatable {
 }
 
 private struct PickySettingsView: View {
-    static let size = NSSize(width: 440, height: 670)
+    static let size = NSSize(width: 440, height: 610)
     static var appIcon: NSImage {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let image = NSImage(contentsOf: url) { return image }
@@ -211,6 +211,10 @@ private struct PickySettingsView: View {
     @State private var registrationError: String?
 
     var body: some View {
+        let shortcutNumbers = Dictionary(
+            uniqueKeysWithValues: preferences.enabledBrowsers.prefix(9).enumerated().map { ($1.id, $0 + 1) }
+        )
+
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Image(nsImage: PickySettingsView.appIcon)
@@ -230,7 +234,7 @@ private struct PickySettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Default Browser").font(.headline)
+                        Text("Default browser").font(.headline)
                         Text(defaultStatus.detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -241,16 +245,13 @@ private struct PickySettingsView: View {
                     if defaultStatus.isDefault {
                         HStack(spacing: 4) {
                             Image(systemName: "checkmark.circle.fill")
-                            Text("Default browser")
+                            Text("Active")
                         }
-                        .font(.caption.weight(.medium))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.green)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.14), in: Capsule())
                         .fixedSize()
                     } else {
-                        Button("Set as Default Browser", action: setAsDefaultBrowser)
+                        Button("Set as default browser", action: setAsDefaultBrowser)
                             .buttonStyle(TactileButtonStyle(prominent: true))
                             .disabled(isSettingDefault)
                             .fixedSize()
@@ -266,47 +267,87 @@ private struct PickySettingsView: View {
             }
             .surfaceCard()
 
-            List {
-                ForEach(preferences.browsers) { browser in
-                    Toggle(isOn: Binding(
-                        get: { !preferences.disabledBrowsers.contains(browser.id) },
-                        set: { preferences.setEnabled($0, for: browser.id) }
-                    )) {
-                        HStack(spacing: 10) {
-                            Image(nsImage: BrowserPreferences.icon(for: browser.url))
-                                .resizable()
-                                .frame(width: 20, height: 20)
-                                .accessibilityHidden(true)
-                            Text(browser.name)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .tint(.accentColor)
-                    .padding(.vertical, 4)
-                }
-                .onMove(perform: preferences.move)
-            }
-            .listStyle(.inset)
-            .accessibilityLabel("Browsers")
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Button("Reset Order", action: preferences.resetOrder)
-                        .buttonStyle(TactileButtonStyle())
-                        .disabled(preferences.browsers.isEmpty)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Browsers").font(.headline)
+                    Spacer()
                     Button("Rescan") {
                         preferences.reconcile(with: AppDelegate.installedBrowserModels())
                     }
                     .buttonStyle(TactileButtonStyle())
+                    Button("Reset order", action: preferences.resetOrder)
+                        .buttonStyle(TactileButtonStyle())
+                        .disabled(preferences.browsers.isEmpty)
+                }
+                .controlSize(.small)
+
+                List {
+                    ForEach(preferences.browsers) { browser in
+                        let enabled = !preferences.disabledBrowsers.contains(browser.id)
+                        Toggle(isOn: Binding(
+                            get: { enabled },
+                            set: { preferences.setEnabled($0, for: browser.id) }
+                        )) {
+                            HStack(spacing: 10) {
+                                Image(nsImage: BrowserPreferences.icon(for: browser.url))
+                                    .resizable()
+                                    .frame(width: 20, height: 20)
+                                    .accessibilityHidden(true)
+                                Text(browser.name)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 6)
+                                if let number = shortcutNumbers[browser.id] {
+                                    Text("\(number)")
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 20, height: 20)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(Color.primary.opacity(0.06))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                        )
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .opacity(enabled ? 1 : 0.45)
+                        }
+                        .toggleStyle(.switch)
+                        .tint(.accentColor)
+                        .help(browser.name)
+                        .padding(.vertical, 3)
+                    }
+                    .onMove(perform: preferences.move)
+                }
+                .listStyle(.inset)
+                .accessibilityLabel("Browsers")
+                .overlay {
+                    if preferences.browsers.isEmpty {
+                        VStack(spacing: 4) {
+                            Text("No browsers found")
+                                .font(.subheadline.weight(.medium))
+                            Text("Install a browser in /Applications and click Rescan.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding()
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text("Drag to reorder. Turn off to hide from picker.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Rules…", action: openRules)
                         .buttonStyle(TactileButtonStyle())
+                        .controlSize(.small)
                 }
-                .controlSize(.small)
-                Text("Drag to reorder. Turn a browser off to hide it from the picker.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 10) {
