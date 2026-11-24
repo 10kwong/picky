@@ -328,9 +328,12 @@ class CommandSheet: NSView {
 
     private func configureGlass() {
         if #available(macOS 26.0, *), let glass = glassBackdrop as? NSGlassEffectView {
-            glass.style = .clear
+            glass.style = .regular
             glass.cornerRadius = Look.cornerRadius
-            glass.tintColor = nil
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                glass.tintColor = NSColor.windowBackgroundColor.withAlphaComponent(dark ? 0.24 : 0.30)
+            }
         }
     }
 
@@ -495,6 +498,7 @@ class CommandSheet: NSView {
 
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyColors() }
     func applyColors() {
+        configureGlass()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let opaque = displayOptions.reduceTransparency || renderWithoutGlass
