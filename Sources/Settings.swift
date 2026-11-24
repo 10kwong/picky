@@ -106,6 +106,48 @@ func makeSettingsWindow(preferences: BrowserPreferences, rememberFrame: Bool = t
     return window
 }
 
+struct TactileButtonStyle: ButtonStyle {
+    var prominent = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let hPad: CGFloat = controlSize == .small ? 10 : 12
+        let vPad: CGFloat = controlSize == .small ? 4 : 5.5
+        let pressed = configuration.isPressed && isEnabled
+
+        configuration.label
+            .font(controlSize == .small ? .callout : .body)
+            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .padding(.horizontal, hPad)
+            .padding(.vertical, vPad)
+            .background(
+                shape.fill(prominent ? Color.accentColor : Color.primary.opacity(0.06))
+            )
+            .overlay(
+                shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
+            .contentShape(shape)
+            .scaleEffect(reduceMotion ? 1.0 : (pressed ? 0.97 : 1.0))
+            .opacity(isEnabled ? (pressed ? 0.90 : 1.0) : 0.45)
+            .animation(
+                reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14),
+                value: pressed
+            )
+    }
+}
+
+extension View {
+    func surfaceCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return padding(12)
+            .background(shape.fill(Color.primary.opacity(0.035)))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5))
+    }
+}
+
 private struct DefaultBrowserStatus: Equatable {
     let httpHandler: URL?
     let httpsHandler: URL?
@@ -176,14 +218,14 @@ private struct PickySettingsView: View {
                     .frame(width: 40, height: 40)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Picky").font(.title2.weight(.semibold))
+                    Text("Picky")
+                        .font(.title2.weight(.semibold))
+                        .tracking(-0.35)
                     Text("Choose the browsers the picker offers, in order.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            Divider()
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 12) {
@@ -192,6 +234,7 @@ private struct PickySettingsView: View {
                         Text(defaultStatus.detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
@@ -208,6 +251,7 @@ private struct PickySettingsView: View {
                         .fixedSize()
                     } else {
                         Button("Set as Default Browser", action: setAsDefaultBrowser)
+                            .buttonStyle(TactileButtonStyle(prominent: true))
                             .disabled(isSettingDefault)
                             .fixedSize()
                     }
@@ -216,9 +260,11 @@ private struct PickySettingsView: View {
                     Text(registrationError)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .monospacedDigit()
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .surfaceCard()
 
             List {
                 ForEach(preferences.browsers) { browser in
@@ -244,14 +290,17 @@ private struct PickySettingsView: View {
             .accessibilityLabel("Browsers")
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(spacing: 8) {
                     Button("Reset Order", action: preferences.resetOrder)
+                        .buttonStyle(TactileButtonStyle())
                         .disabled(preferences.browsers.isEmpty)
                     Button("Rescan") {
                         preferences.reconcile(with: AppDelegate.installedBrowserModels())
                     }
+                    .buttonStyle(TactileButtonStyle())
                     Spacer()
                     Button("Rules…", action: openRules)
+                        .buttonStyle(TactileButtonStyle())
                 }
                 .controlSize(.small)
                 Text("Drag to reorder. Turn a browser off to hide it from the picker.")
@@ -260,14 +309,13 @@ private struct PickySettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider()
-
             VStack(alignment: .leading, spacing: 10) {
                 Text("Links").font(.headline)
                 linkSwitch("Strip tracking parameters",
                            detail: "Removes utm_*, fbclid, gclid and similar before opening.", isOn: $stripTracking)
                 linkSwitch("Force HTTPS", detail: "Opens http:// links as https://.", isOn: $forceHTTPS)
             }
+            .surfaceCard()
         }
         .padding(20)
         .frame(width: Self.size.width, height: Self.size.height)

@@ -20,12 +20,13 @@ func symbol(_ name: String, _ size: CGFloat, _ color: NSColor) -> NSImageView {
 
 struct PickerSpring {
     // Mass is 1. For response R and damping fraction Z, k = (2π/R)² and c = 2Z√k.
-    static let appear = Self(response: 0.28, fraction: 0.86)  // k ≈ 503.55, c ≈ 38.60
-    static let dismiss = Self(response: 0.20, fraction: 0.90) // k ≈ 986.96, c ≈ 56.55
-    static let press = Self(response: 0.30, fraction: 0.70)   // k ≈ 438.65, c ≈ 29.32
-    static let badge = Self(response: 0.28, fraction: 0.80)   // k ≈ 503.55, c ≈ 35.90
+    static let appear = Self(response: 0.18, fraction: 1.0)
+    static let dismiss = Self(response: 0.13, fraction: 1.0)
+    static let press = Self(response: 0.14, fraction: 1.0)
+    static let badge = Self(response: 0.16, fraction: 0.95)
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static let easeOut = CAMediaTimingFunction(name: .easeOut)
+    static let easeOut = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+    static let easeInOut = CAMediaTimingFunction(controlPoints: 0.77, 0, 0.175, 1)
 
     let response: Double
     let fraction: Double
@@ -76,6 +77,24 @@ extension CALayer {
             group.isRemovedOnCompletion = false
         }
         add(group, forKey: "pickerScale")
+    }
+}
+
+extension NSTextField {
+    static func opticalKern(for size: CGFloat) -> CGFloat {
+        size >= 15 ? -0.25 : (size <= 11 ? 0.12 : 0)
+    }
+
+    func setAttributedText(_ text: String, kern: CGFloat) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        style.lineBreakMode = lineBreakMode
+        var attributes: [NSAttributedString.Key: Any] = [
+            .kern: kern,
+            .paragraphStyle: style
+        ]
+        if let font = font { attributes[.font] = font }
+        attributedStringValue = NSAttributedString(string: text, attributes: attributes)
     }
 }
 

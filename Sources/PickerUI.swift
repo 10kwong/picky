@@ -82,11 +82,11 @@ class PickerPanel: NSPanel {
             return
         }
         let spring = show ? PickerSpring.appear : .dismiss
-        let scale = spring.animation("transform.scale", from: show ? 0.97 : layer?.visibleScale ?? 1,
-                                     to: show ? 1 : 0.98)
+        let scale = spring.animation("transform.scale", from: show ? 0.96 : layer?.visibleScale ?? 1,
+                                     to: show ? 1 : 0.97)
         layer?.animateScale([scale], duration: scale.duration, anchor: cursorAnchor)
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = show ? 0.12 : 0.09
+            context.duration = show ? 0.13 : 0.08
             context.timingFunction = PickerSpring.easeOut
             self.animator().alphaValue = show ? 1 : 0
         }, completionHandler: completion)
@@ -226,7 +226,7 @@ class BrowserRowView: NSView {
             return
         }
         let scale = PickerSpring.press.animation("transform.scale", from: layer.visibleScale,
-                                                 to: value ? 0.96 : 1)
+                                                 to: value ? 0.97 : 1)
         layer.animateScale([scale], duration: scale.duration, hold: value)
     }
 
@@ -251,7 +251,7 @@ class CommandSheet: NSView {
     let errorBanner = NSView()
     let warning = symbol("exclamationmark.triangle.fill", 11, .systemRed)
     let errorText = label("", 11.5, .medium, .systemRed)
-    let topDivider = NSView(), bottomDivider = NSView()
+    let topDivider = NSView(), bottomDivider = NSView(), topHighlight = NSView()
     let scroll = NSScrollView()
     let document = FlippedView()
     let footer = NSView()
@@ -266,7 +266,6 @@ class CommandSheet: NSView {
     private var icons: [URL: NSImage] = [:]
     private var displayedURLs: [URL] = []
     private var batchPopOpacity: CGFloat?
-    private var privatePopOpacity: CGFloat?
     private(set) var rows: [BrowserRowView] = []
     private(set) var hasError = false
     private(set) var isPrivate = false
@@ -343,21 +342,25 @@ class CommandSheet: NSView {
         layer?.masksToBounds = true
         layer?.borderWidth = 0.5
         updateBackdrop()
-        [header, topDivider, errorBanner, scroll, bottomDivider, footer].forEach { contentHost.addSubview($0) }
+        [header, topDivider, errorBanner, scroll, bottomDivider, footer, topHighlight].forEach { contentHost.addSubview($0) }
         [link, host, suffix, privateCapsule, batch].forEach { header.addSubview($0) }
         host.lineBreakMode = .byTruncatingMiddle
         suffix.lineBreakMode = .byTruncatingMiddle
         privateCapsule.wantsLayer = true
         privateCapsule.layer?.cornerRadius = 10
+        privateCapsule.layer?.cornerCurve = .continuous
         privateCapsule.isHidden = true
+        privateText.setAttributedText("Private", kern: 0.12)
         privateCapsule.addSubview(privateLock)
         privateCapsule.addSubview(privateText)
         batch.wantsLayer = true
         batch.layer?.cornerRadius = 10
+        batch.layer?.cornerCurve = .continuous
         batch.isHidden = true
         batchText.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         batch.addSubview(batchText)
         errorBanner.wantsLayer = true
+        errorBanner.layer?.cornerCurve = .continuous
         errorBanner.alphaValue = 0
         errorBanner.isHidden = true
         [warning, errorText].forEach { errorBanner.addSubview($0) }
@@ -369,7 +372,9 @@ class CommandSheet: NSView {
         scroll.documentView = document
         footer.addSubview(openHint)
         footer.addSubview(cancelHint)
+        openHint.setAttributedText(Self.defaultOpenHint, kern: 0.12)
         cancelHint.alignment = .right
+        cancelHint.setAttributedText("esc Cancel", kern: 0.12)
         applyColors()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(displayOptionsDidChange(_:)),
@@ -511,6 +516,8 @@ class CommandSheet: NSView {
             [topDivider, bottomDivider].forEach {
                 $0.wantsLayer = true; $0.layer?.backgroundColor = NSColor.separatorColor.cgColor
             }
+            topHighlight.wantsLayer = true
+            topHighlight.layer?.backgroundColor = NSColor.white.withAlphaComponent(dark ? 0.16 : 0.45).cgColor
             batch.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
             privateCapsule.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
             errorBanner.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(dark ? 0.20 : 0.13).cgColor
@@ -536,8 +543,7 @@ class CommandSheet: NSView {
         guard on != isPrivate || presenting else { return }
         isPrivate = on
         privateCapsule.isHidden = !on
-        if on { privatePopOpacity = 0 }  // pop() is skipped under Reduce Motion; hiding is always instant.
-        openHint.stringValue = on ? Self.privateOpenHint : Self.defaultOpenHint
+        openHint.setAttributedText(on ? Self.privateOpenHint : Self.defaultOpenHint, kern: 0.12)
         openHint.textColor = on ? .controlAccentColor : .tertiaryLabelColor
         rows.forEach { $0.privateMode = on }
         if !needsLayout { layoutHeader() }
@@ -558,7 +564,7 @@ class CommandSheet: NSView {
         suffix.lineBreakMode = unique.isEmpty ? .byTruncatingMiddle : .byTruncatingTail
         suffix.isHidden = suffix.stringValue.isEmpty
         header.toolTip = urls.map(\.absoluteString).joined(separator: "\n")
-        batchText.stringValue = "\(urls.count) links"
+        batchText.setAttributedText("\(urls.count) links", kern: 0.12)
     }
 
     private func pop(_ badge: NSView, fromOpacity opacity: CGFloat) {
@@ -568,16 +574,12 @@ class CommandSheet: NSView {
             layer.removeAnimation(forKey: "pickerScale")
             return
         }
-        let up = PickerSpring.badge.animation("transform.scale", from: 1, to: 1.06)
-        // At this spring's first target crossing (0.186 s), start the return leg.
-        up.duration = 0.186
-        let down = PickerSpring.badge.animation("transform.scale", from: 1.06, to: 1)
-        down.beginTime = up.duration
-        layer.animateScale([up, down], duration: up.duration + down.duration)
+        let scale = PickerSpring.badge.animation("transform.scale", from: 0.95, to: 1)
+        layer.animateScale([scale], duration: scale.duration)
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = opacity
         fade.toValue = 1
-        fade.duration = 0.14
+        fade.duration = 0.12
         fade.timingFunction = PickerSpring.easeOut
         layer.add(fade, forKey: "badgeOpacity")
     }
@@ -623,10 +625,6 @@ class CommandSheet: NSView {
             batchPopOpacity = nil
             pop(batch, fromOpacity: opacity)
         }
-        if let opacity = privatePopOpacity {
-            privatePopOpacity = nil
-            pop(privateCapsule, fromOpacity: opacity)
-        }
     }
 
     override func layout() {
@@ -637,6 +635,7 @@ class CommandSheet: NSView {
         let listPadding = 6 * chromeScale
         let footerHeight = 26 * chromeScale
         let dividerHeight = 0.5 * chromeScale
+        topHighlight.frame = NSRect(x: 0, y: 0, width: width, height: 0.5)
         header.frame = NSRect(x: 0, y: 0, width: width, height: headerHeight)
         topDivider.frame = NSRect(x: 0, y: headerHeight - dividerHeight, width: width, height: dividerHeight)
         errorBanner.frame = NSRect(x: 0, y: headerHeight, width: width, height: errorHeight)

@@ -19,6 +19,23 @@ private struct RunningApp: Identifiable, Equatable {
     let label: String
 }
 
+private struct TactileIconButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(configuration.isPressed ? Color.primary : Color.secondary)
+            .padding(4)
+            .contentShape(Rectangle())
+            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.92 : 1.0))
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(
+                reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14),
+                value: configuration.isPressed
+            )
+    }
+}
+
 private struct PickyRulesView: View {
     static let size = NSSize(width: 460, height: 540)
 
@@ -34,7 +51,9 @@ private struct PickyRulesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Rules").font(.title2.weight(.semibold))
+                Text("Rules")
+                    .font(.title2.weight(.semibold))
+                    .tracking(-0.35)
                 Text("The first matching rule opens the link without the picker. Hold ⌘ to always pick.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -78,7 +97,7 @@ private struct PickyRulesView: View {
                         } label: {
                             Image(systemName: "trash")
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(TactileIconButtonStyle())
                         .help("Delete rule")
                         .accessibilityLabel("Delete rule \(summary(rule))")
                     }
@@ -94,46 +113,50 @@ private struct PickyRulesView: View {
                 }
             }
 
-            GroupBox("New Rule") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("Match", selection: $kind) {
-                        Text("Host suffix").tag(Rule.Kind.hostSuffix)
-                        Text("Regex").tag(Rule.Kind.regex)
-                    }
-                    .pickerStyle(.segmented)
-                    TextField(kind == .hostSuffix ? "example.com" : #"^(.+\.)?example\.(com|org)$"#,
-                              text: $pattern)
-                    HStack(spacing: 6) {
-                        TextField("Source app bundle ID (blank = any app)", text: $source)
-                        Menu {
-                            Button("Any App") { source = "" }
-                            if !runningApps.isEmpty {
-                                Divider()
-                                ForEach(runningApps) { app in
-                                    Button(app.label) { source = app.id }
-                                }
-                            }
-                        } label: {
-                            Label("Apps", systemImage: "app.badge")
-                        }
-                        .fixedSize()
-                        .help("Choose from running apps")
-                    }
-                    Picker("Browser", selection: $browserID) {
-                        ForEach(preferences.browsers) { Text($0.name).tag($0.id) }
-                    }
-                    HStack {
-                        if let error = error {
-                            Text(error).font(.caption).foregroundStyle(.red)
-                        }
-                        Spacer()
-                        Button("Add", action: add)
-                            .keyboardShortcut(.defaultAction)
-                            .disabled(preferences.browsers.isEmpty)
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("New Rule").font(.headline)
+                Picker("Match", selection: $kind) {
+                    Text("Host suffix").tag(Rule.Kind.hostSuffix)
+                    Text("Regex").tag(Rule.Kind.regex)
                 }
-                .padding(4)
+                .pickerStyle(.segmented)
+                TextField(kind == .hostSuffix ? "example.com" : #"^(.+\.)?example\.(com|org)$"#,
+                          text: $pattern)
+                HStack(spacing: 6) {
+                    TextField("Source app bundle ID (blank = any app)", text: $source)
+                    Menu {
+                        Button("Any App") { source = "" }
+                        if !runningApps.isEmpty {
+                            Divider()
+                            ForEach(runningApps) { app in
+                                Button(app.label) { source = app.id }
+                            }
+                        }
+                    } label: {
+                        Label("Apps", systemImage: "app.badge")
+                    }
+                    .fixedSize()
+                    .help("Choose from running apps")
+                }
+                Picker("Browser", selection: $browserID) {
+                    ForEach(preferences.browsers) { Text($0.name).tag($0.id) }
+                }
+                HStack {
+                    if let error = error {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button("Add", action: add)
+                        .buttonStyle(TactileButtonStyle(prominent: true))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(preferences.browsers.isEmpty)
+                }
             }
+            .surfaceCard()
             .onChange(of: pattern) { _ in error = nil }
             .onChange(of: kind) { _ in error = nil }
 
