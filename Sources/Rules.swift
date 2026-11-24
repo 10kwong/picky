@@ -1,0 +1,232 @@
+import AppKit
+import SwiftUI
+
+func makeRulesWindow(rules: RuleStore, preferences: BrowserPreferences) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: PickyRulesView.size),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = "Picky Rules"
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: PickyRulesView(store: rules, preferences: preferences))
+    let frameName = "Picky Rules"
+    if !window.setFrameUsingName(frameName) { window.center() }
+    window.setFrameAutosaveName(frameName)
+    window.setContentSize(PickyRulesView.size)
+    return window
+}
+
+private struct RunningApp: Identifiable, Equatable {
+    let id: String
+    let label: String
+}
+
+private struct PickyRulesView: View {
+    static let size = NSSize(width: 460, height: 540)
+
+    @ObservedObject var store: RuleStore
+    @ObservedObject var preferences: BrowserPreferences
+    @State private var kind = Rule.Kind.hostSuffix
+    @State private var pattern = ""
+    @State private var source = ""
+    @State private var browserID = ""
+    @State private var error: String?
+    @State private var runningApps = Self.currentRunningApps()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Rules").font(.title2.weight(.semibold))
+                Text("The first matching rule opens the link without the picker. Hold ⌘ to always pick.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            List {
+                ForEach($store.rules) { $rule in
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: $rule.enabled)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        HStack(spacing: 8) {
+                            if let url = browserURL(for: rule.browserID) {
+                                Image(nsImage: BrowserPreferences.icon(for: url))
+                                    .resizable()
+                                    .frame(width: 20, height: 20)
+                                    .accessibilityHidden(true)
+                            } else {
+                                Image(systemName: "globe")
+                                    .frame(width: 20, height: 20)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(summary(rule))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if let detail = detail(rule) {
+                                    Text(detail)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                        }
+                        .opacity(rule.enabled ? 1 : 0.5)
+                        Spacer()
+                        Button {
+                            store.rules.removeAll { $0.id == rule.id }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Delete rule")
+                        .accessibilityLabel("Delete rule \(summary(rule))")
+                    }
+                    .padding(.vertical, 3)
+                }
+                .onMove { store.rules.move(fromOffsets: $0, toOffset: $1) }
+            }
+            .listStyle(.inset)
+            .accessibilityLabel("Rules")
+            .overlay {
+                if store.rules.isEmpty {
+                    Text("No rules. Every link shows the picker.").foregroundStyle(.secondary)
+                }
+            }
+
+            GroupBox("New Rule") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Match", selection: $kind) {
+                        Text("Host suffix").tag(Rule.Kind.hostSuffix)
+                        Text("Regex").tag(Rule.Kind.regex)
+                    }
+                    .pickerStyle(.segmented)
+                    TextField(kind == .hostSuffix ? "example.com" : #"^(.+\.)?example\.(com|org)$"#,
+                              text: $pattern)
+                    HStack(spacing: 6) {
+                        TextField("Source app bundle ID (blank = any app)", text: $source)
+                        Menu {
+                            Button("Any App") { source = "" }
+                            if !runningApps.isEmpty {
+                                Divider()
+                                ForEach(runningApps) { app in
+                                    Button(app.label) { source = app.id }
+                                }
+                            }
+                        } label: {
+                            Label("Apps", systemImage: "app.badge")
+                        }
+                        .fixedSize()
+                        .help("Choose from running apps")
+                    }
+                    Picker("Browser", selection: $browserID) {
+                        ForEach(preferences.browsers) { Text($0.name).tag($0.id) }
+                    }
+                    HStack {
+                        if let error = error {
+                            Text(error).font(.caption).foregroundStyle(.red)
+                        }
+                        Spacer()
+                        Button("Add", action: add)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(preferences.browsers.isEmpty)
+                    }
+                }
+                .padding(4)
+            }
+            .onChange(of: pattern) { _ in error = nil }
+            .onChange(of: kind) { _ in error = nil }
+
+            Text("Drag to reorder. Rules are checked top to bottom against the link's host.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            syncBrowserSelection()
+            refreshRunningApps()
+        }
+        .onChange(of: preferences.browsers) { _ in syncBrowserSelection() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshRunningApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            refreshRunningApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            refreshRunningApps()
+        }
+    }
+
+    private func syncBrowserSelection() {
+        if browserID.isEmpty || !preferences.browsers.contains(where: { $0.id == browserID }) {
+            browserID = preferences.browsers.first?.id ?? ""
+        }
+    }
+
+    private func refreshRunningApps() {
+        runningApps = Self.currentRunningApps()
+    }
+
+    private static func currentRunningApps() -> [RunningApp] {
+        var seen = Set<String>()
+        let apps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> (id: String, name: String)? in
+                guard let id = app.bundleIdentifier, seen.insert(id).inserted else { return nil }
+                return (id: id, name: app.localizedName ?? id)
+            }
+        let nameCounts = Dictionary(apps.map { ($0.name, 1) }, uniquingKeysWith: +)
+        return apps
+            .sorted {
+                let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+            }
+            .map { app in
+                let label = (nameCounts[app.name] ?? 0) > 1 ? "\(app.name) (\(app.id))" : app.name
+                return RunningApp(id: app.id, label: label)
+            }
+    }
+
+    private func browserURL(for bundleID: String) -> URL? {
+        preferences.browsers.first { $0.id == bundleID }?.url
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
+
+    private func add() {
+        if let message = Rule.validate(kind: kind, pattern: pattern) {
+            error = message
+            return
+        }
+        let normalized = kind == .hostSuffix
+            ? Rule.normalizeHostSuffix(pattern)
+            : pattern.trimmingCharacters(in: .whitespaces)
+        guard !normalized.isEmpty else {
+            error = "Enter a pattern."
+            return
+        }
+        let app = source.trimmingCharacters(in: .whitespaces)
+        let browser = browserID.isEmpty ? preferences.browsers.first?.id ?? "" : browserID
+        store.rules.append(Rule(kind: kind, pattern: normalized,
+                                sourceBundleID: app.isEmpty ? nil : app, browserID: browser))
+        pattern = ""
+        source = ""
+        error = nil
+    }
+
+    private func summary(_ rule: Rule) -> String {
+        let match = rule.kind == .hostSuffix ? rule.pattern : "regex"
+        let app = rule.sourceBundleID.map { appName(forBundleID: $0) + " + " } ?? ""
+        let browser = preferences.browsers.first { $0.id == rule.browserID }?.name
+            ?? appName(forBundleID: rule.browserID)
+        return "\(app)\(match) → \(browser)"
+    }
+
+    private func detail(_ rule: Rule) -> String? {
+        let parts = [rule.kind == .regex ? rule.pattern : nil, rule.sourceBundleID].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ·  ")
+    }
+}

@@ -1,0 +1,15 @@
+/build/
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+*.err
+PROMPT-*.md
+*-last.md
+reaudit*.md
+bug-audit-sol.md
+hydrogen-review.md
+redesign-neon.md
+verify/ax-dump.txt
+verify/before-predicate.swift
+verify/ax-buttons.scpt

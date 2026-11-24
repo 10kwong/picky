@@ -1,0 +1,324 @@
+import AppKit
+import SwiftUI
+
+struct Browser: Identifiable, Equatable {
+    let id: String
+    let url: URL
+    let name: String
+}
+
+final class BrowserPreferences: ObservableObject {
+    @Published private(set) var browsers: [Browser] = []
+    @Published private(set) var disabledBrowsers: Set<String> = []
+    private var defaultOrder: [Browser] = []
+    private let defaults = UserDefaults.standard
+    private static let iconLock = NSLock()
+    private static var iconCache: [URL: NSImage] = [:]
+
+    static func icon(for url: URL) -> NSImage {
+        iconLock.lock()
+        if let cached = iconCache[url] {
+            iconLock.unlock()
+            return cached
+        }
+        iconLock.unlock()
+
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        iconLock.lock()
+        if let existing = iconCache[url] {
+            iconLock.unlock()
+            return existing
+        }
+        iconCache[url] = image
+        iconLock.unlock()
+        return image
+    }
+
+    var enabledBrowsers: [Browser] {
+        browsers.filter { !disabledBrowsers.contains($0.id) }
+    }
+
+    func reconcile(with installed: [Browser]) {
+        let byID = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
+        // Default pecking order: Safari, Edge, Brave, Chrome, Opera, then everything else by name.
+        let preferred = ["com.apple.Safari", "com.microsoft.edgemac",
+                         "com.brave.Browser", "com.google.Chrome", "com.operasoftware.Opera"]
+        let orderedDefaults = preferred.compactMap { byID[$0] }
+            + installed.filter { !preferred.contains($0.id) }
+        defaultOrder = orderedDefaults
+        var seen = Set<String>()
+        let savedOrder = defaults.stringArray(forKey: "browserOrder") ?? []
+        let seeds = savedOrder.isEmpty ? orderedDefaults.map(\.id) : savedOrder + installed.map(\.id)
+        let order = seeds.compactMap { id in
+            byID[id].flatMap { seen.insert(id).inserted ? $0 : nil }
+        }
+        saveOrder(order)
+
+        let savedDisabled = defaults.stringArray(forKey: "disabledBrowsers") ?? []
+        saveDisabled(Set(savedDisabled.filter { byID[$0] != nil }))
+    }
+
+    func move(from offsets: IndexSet, to destination: Int) {
+        var order = browsers
+        order.move(fromOffsets: offsets, toOffset: destination)
+        saveOrder(order)
+    }
+
+    func resetOrder() { saveOrder(defaultOrder) }
+
+    func setEnabled(_ enabled: Bool, for id: String) {
+        var disabled = disabledBrowsers
+        if enabled { disabled.remove(id) }
+        else { disabled.insert(id) }
+        saveDisabled(disabled)
+    }
+
+    private func saveOrder(_ order: [Browser]) {
+        let ids = order.map(\.id)
+        if defaults.stringArray(forKey: "browserOrder") != ids {
+            defaults.set(ids, forKey: "browserOrder")
+        }
+        if browsers != order { browsers = order }
+    }
+
+    private func saveDisabled(_ disabled: Set<String>) {
+        let ids = disabled.sorted()
+        if defaults.stringArray(forKey: "disabledBrowsers") != ids {
+            defaults.set(ids, forKey: "disabledBrowsers")
+        }
+        if disabledBrowsers != disabled { disabledBrowsers = disabled }
+    }
+}
+
+func makeSettingsWindow(preferences: BrowserPreferences, rememberFrame: Bool = true,
+                        openRules: @escaping () -> Void = {}) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: PickySettingsView.size),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = "Picky Settings"
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: PickySettingsView(preferences: preferences, openRules: openRules))
+    if rememberFrame {
+        let frameName = "Picky Settings"
+        if !window.setFrameUsingName(frameName) { window.center() }
+        window.setFrameAutosaveName(frameName)
+    }
+    window.setContentSize(PickySettingsView.size)
+    return window
+}
+
+private struct DefaultBrowserStatus: Equatable {
+    let httpHandler: URL?
+    let httpsHandler: URL?
+
+    static func current() -> Self {
+        Self(
+            httpHandler: URL(string: "http://example.com").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) },
+            httpsHandler: URL(string: "https://example.com").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+        )
+    }
+
+    var isDefault: Bool {
+        Self.isCurrentApp(httpHandler) && Self.isCurrentApp(httpsHandler)
+    }
+
+    var detail: String {
+        if isDefault { return "Picky handles http and https links." }
+        let httpName = Self.handlerName(for: httpHandler)
+        let httpsName = Self.handlerName(for: httpsHandler)
+        if httpName == httpsName {
+            return httpName.map { "Current handler: \($0)" } ?? "No default browser set."
+        }
+        return "http: \(httpName ?? "None") · https: \(httpsName ?? "None")"
+    }
+
+    private static func isCurrentApp(_ url: URL?) -> Bool {
+        guard let url = url else { return false }
+        if url.resolvingSymlinksInPath().path == Bundle.main.bundleURL.resolvingSymlinksInPath().path {
+            return true
+        }
+        if let appID = Bundle.main.bundleIdentifier,
+           let handlerID = Bundle(url: url)?.bundleIdentifier {
+            return handlerID == appID
+        }
+        return false
+    }
+
+    private static func handlerName(for url: URL?) -> String? {
+        guard let url = url else { return nil }
+        let bundle = Bundle(url: url)
+        return bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+    }
+}
+
+private struct PickySettingsView: View {
+    static let size = NSSize(width: 440, height: 670)
+    static var appIcon: NSImage {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) { return image }
+        return NSApp.applicationIconImage
+    }
+
+    @ObservedObject var preferences: BrowserPreferences
+    let openRules: () -> Void
+    @AppStorage("stripTracking") private var stripTracking = true
+    @AppStorage("forceHTTPS") private var forceHTTPS = false
+    @State private var defaultStatus = DefaultBrowserStatus.current()
+    @State private var isSettingDefault = false
+    @State private var registrationError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(nsImage: PickySettingsView.appIcon)
+                    .resizable()
+                    .frame(width: 40, height: 40)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Picky").font(.title2.weight(.semibold))
+                    Text("Choose the browsers the picker offers, in order.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default Browser").font(.headline)
+                        Text(defaultStatus.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if defaultStatus.isDefault {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("Default browser")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                        .fixedSize()
+                    } else {
+                        Button("Set as Default Browser", action: setAsDefaultBrowser)
+                            .disabled(isSettingDefault)
+                            .fixedSize()
+                    }
+                }
+                if let registrationError = registrationError {
+                    Text(registrationError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            List {
+                ForEach(preferences.browsers) { browser in
+                    Toggle(isOn: Binding(
+                        get: { !preferences.disabledBrowsers.contains(browser.id) },
+                        set: { preferences.setEnabled($0, for: browser.id) }
+                    )) {
+                        HStack(spacing: 10) {
+                            Image(nsImage: BrowserPreferences.icon(for: browser.url))
+                                .resizable()
+                                .frame(width: 20, height: 20)
+                                .accessibilityHidden(true)
+                            Text(browser.name)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .tint(.accentColor)
+                    .padding(.vertical, 4)
+                }
+                .onMove(perform: preferences.move)
+            }
+            .listStyle(.inset)
+            .accessibilityLabel("Browsers")
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Button("Reset Order", action: preferences.resetOrder)
+                        .disabled(preferences.browsers.isEmpty)
+                    Button("Rescan") {
+                        preferences.reconcile(with: AppDelegate.installedBrowserModels())
+                    }
+                    Spacer()
+                    Button("Rules…", action: openRules)
+                }
+                .controlSize(.small)
+                Text("Drag to reorder. Turn a browser off to hide it from the picker.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Links").font(.headline)
+                linkSwitch("Strip tracking parameters",
+                           detail: "Removes utm_*, fbclid, gclid and similar before opening.", isOn: $stripTracking)
+                linkSwitch("Force HTTPS", detail: "Opens http:// links as https://.", isOn: $forceHTTPS)
+            }
+        }
+        .padding(20)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear(perform: refreshDefaultStatus)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshDefaultStatus()
+        }
+    }
+
+    private func refreshDefaultStatus() {
+        defaultStatus = DefaultBrowserStatus.current()
+        if defaultStatus.isDefault { registrationError = nil }
+    }
+
+    private func setAsDefaultBrowser() {
+        guard !isSettingDefault else { return }
+        isSettingDefault = true
+        registrationError = nil
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { httpError in
+            DispatchQueue.main.async {
+                NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { httpsError in
+                    DispatchQueue.main.async {
+                        isSettingDefault = false
+                        refreshDefaultStatus()
+                        let messages = [httpError, httpsError].compactMap { $0?.localizedDescription }
+                        var seen = Set<String>()
+                        let unique = messages.filter { seen.insert($0).inserted }
+                        registrationError = unique.isEmpty ? nil : unique.joined(separator: " ")
+                    }
+                }
+            }
+        }
+    }
+
+    private func linkSwitch(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle(title, isOn: isOn)
+                .toggleStyle(.switch)
+                .tint(.accentColor)
+                .labelsHidden()
+        }
+    }
+}
+
