@@ -15,7 +15,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let rules = RuleStore()
     private var pendingLinks: [PendingLink] = []
     private var receivedLinks = false  // A directly routed link must not open Settings on launch.
-    var browsers: [(url: URL, name: String)] = []
+    var browsers: [Browser] = []
     var openingBrowser = false
     var selectedIndex = 0
     private var hoverMouseLocation = NSPoint.zero
@@ -23,23 +23,64 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let scansSynchronously: Bool
     private var isScanning = false
     private var hasScanned = false
+    private(set) var cacheWasWarmAtStart = false
     var sheet: CommandSheet? { picker?.contentView as? CommandSheet }
 
     init(scansSynchronously: Bool = false) {
         self.scansSynchronously = scansSynchronously
+        super.init()
+        if !scansSynchronously && preferences.loadCached() {
+            cacheWasWarmAtStart = true
+            refreshEnabledBrowsers()
+            hasScanned = true
+        }
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
         let mainMenu = NSMenu()
         let appItem = mainMenu.addItem(withTitle: "Picky", action: nil, keyEquivalent: "")
         let menu = NSMenu(title: "Picky")
         appItem.submenu = menu
         let settingsItem = menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
+        let clipboardItem = menu.addItem(withTitle: "Open Clipboard Link", action: #selector(openFromClipboard), keyEquivalent: "v")
+        clipboardItem.keyEquivalentModifierMask = [.command, .shift]
+        clipboardItem.target = self
         menu.addItem(.separator())
         let quitItem = menu.addItem(withTitle: "Quit Picky", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quitItem.target = NSApp
         NSApp.mainMenu = mainMenu
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if reusablePicker == nil {
+            reusablePicker = makePicker()
+            if !browsers.isEmpty {
+                (reusablePicker?.contentView as? CommandSheet)?.updateBrowsers(browsers)
+            }
+        }
+        if !scansSynchronously { refreshInstalledBrowsersInBackground() }
+    }
+
+    private func refreshInstalledBrowsersInBackground() {
+        guard !isScanning else { return }
+        isScanning = true
+        DispatchQueue.global(qos: .utility).async {
+            let models = Self.installedBrowserModels()
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isScanning = false
+                self.preferences.reconcile(with: models)
+                self.hasScanned = true
+                // Keep the visible rows and their indices stable until this presentation finishes.
+                if self.picker == nil {
+                    self.refreshEnabledBrowsers()
+                    (self.reusablePicker?.contentView as? CommandSheet)?.updateBrowsers(self.browsers)
+                }
+                self.presentPendingPicker()
+            }
+        }
     }
 
     // AppKit asks for an untitled window on a plain launch. URL opens have their own callback.
@@ -63,9 +104,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if picker == nil {
             (reusablePicker?.contentView as? CommandSheet)?.updateBrowsers(browsers)
         }
-        let window = settingsWindow ?? makeSettingsWindow(preferences: preferences) { [weak self] in
-            self?.showRules()
-        }
+        let window = settingsWindow ?? makeSettingsWindow(preferences: preferences,
+            openRules: { [weak self] in self?.showRules() },
+            openClipboard: { [weak self] in self?.openFromClipboard() })
         settingsWindow = window
         activate()
         window.makeKeyAndOrderFront(nil)
@@ -120,15 +161,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     nonisolated static func installedBrowserModels() -> [Browser] {
-        discoverBrowsers().map { Browser(id: $0.id, url: $0.url, name: $0.name) }
+        discoverBrowsers()
     }
 
     nonisolated static func installedBrowsers() -> [(url: URL, name: String)] {
-        discoverBrowsers().map { (url: $0.url, name: $0.name) }
+        discoverBrowsers().filter { !$0.isNonBrowser && $0.profile == nil }.map { (url: $0.url, name: $0.name) }
     }
 
-    private nonisolated static func discoverBrowsers() -> [(id: String, url: URL, name: String)] {
-        var found: [(id: String, url: URL, name: String)] = []
+    private nonisolated static func discoverBrowsers() -> [Browser] {
+        var found: [Browser] = []
         var seen = Set<String>()
         var visited = Set<String>()
         let userApplications = FileManager.default.homeDirectoryForCurrentUser
@@ -150,11 +191,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 let documents = bundle.object(forInfoDictionaryKey: "CFBundleDocumentTypes")
                     as? [[String: Any]] ?? []
-                let handlesHTML = documents.contains { type in
+                let htmlDocuments = documents.filter { type in
                     (type["LSItemContentTypes"] as? [String] ?? []).contains("public.html")
                         || (type["CFBundleTypeExtensions"] as? [String] ?? []).contains("html")
                         || (type["CFBundleTypeMIMETypes"] as? [String] ?? []).contains("text/html")
                 }
+                let handlesHTML = !htmlDocuments.isEmpty
+                let category = (bundle.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String)?.lowercased() ?? ""
+                let nonBrowserCategory = ["public.app-category.developer-tools", "public.app-category.graphics-design",
+                    "public.app-category.video", "public.app-category.music", "public.app-category.games",
+                    "public.app-category.photography"].contains(category)
+                let isAlternateEditorApp = handlesHTML && htmlDocuments.allSatisfy {
+                    ($0["LSHandlerRank"] as? String)?.caseInsensitiveCompare("Alternate") == .orderedSame
+                } && types.contains { type in
+                    (type["CFBundleTypeRole"] as? String)?.caseInsensitiveCompare("Editor") == .orderedSame
+                        && (type["CFBundleURLSchemes"] as? [String] ?? []).contains {
+                            !["http", "https"].contains($0.lowercased())
+                        }
+                }
+                let isNonBrowser = nonBrowserCategory || isAlternateEditorApp
                 guard handlesWebLinks, handlesHTML,
                       let executable = bundle.infoDictionary?["CFBundleExecutable"] as? String,
                       !executable.isEmpty, !executable.contains("/") else { continue }
@@ -167,7 +222,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
                     ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
                     ?? url.deletingPathExtension().lastPathComponent
-                found.append((id: id, url: url, name: name))
+                found.append(Browser(id: id, bundleID: id, url: url, name: name, profile: nil, isNonBrowser: isNonBrowser))
+                if !isNonBrowser { found.append(contentsOf: discoverProfiles(for: id, appURL: url, appName: name)) }
             }
         }
         return found.sorted {
@@ -184,11 +240,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let source = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         // Clean each link once; the cleaned URL is what the header shows and the browser gets.
         var forPicker: [URL] = []
-        var routed: [(browser: URL, urls: [URL])] = []
+        var routed: [(browser: Browser, urls: [URL])] = []
         for url in urls.map(LinkHygiene.transform) {
             // Holding the private modifier ignores rules so the picker is always reachable.
-            if !flags.contains(.command), let browser = rules.browserURL(for: url, source: source) {
-                if let i = routed.firstIndex(where: { $0.browser == browser }) { routed[i].urls.append(url) }
+            if !flags.contains(.command), let matched = rules.match(url, source: source),
+               let browser = preferences.browser(for: matched.browserID)
+                ?? rules.browserURL(for: url, source: source).map({
+                    Browser(id: matched.browserID, url: $0, name: appName(forBundleID: matched.browserID))
+                }) {
+                if let i = routed.firstIndex(where: { $0.browser.id == browser.id }) { routed[i].urls.append(url) }
                 else { routed.append((browser, [url])) }
             } else {
                 forPicker.append(url)
@@ -198,14 +258,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         enqueueForPicker(forPicker, flags: flags, mouse: mouse)
     }
 
-    private func openDirectly(_ urls: [URL], in browser: URL, flags: NSEvent.ModifierFlags, mouse: NSPoint) {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.allowsRunningApplicationSubstitution = false
-        NSWorkspace.shared.open(urls, withApplicationAt: browser, configuration: configuration) { _, error in
+    private func openDirectly(_ urls: [URL], in browser: Browser, flags: NSEvent.ModifierFlags, mouse: NSPoint) {
+        launchBrowser(browser, urls: urls, privately: false) { error in
             guard error != nil else { return }
             // Never lose a link: if the rule's browser fails, fall back to the picker.
             DispatchQueue.main.async { [weak self] in self?.enqueueForPicker(urls, flags: flags, mouse: mouse) }
         }
+    }
+
+    private static func extractWebURLs(from pasteboard: NSPasteboard) -> [URL] {
+        func valid(_ url: URL) -> Bool {
+            ["http", "https"].contains(url.scheme?.lowercased() ?? "") && !(url.host ?? "").isEmpty
+        }
+        var seen = Set<URL>()
+        if let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            let urls = objects.filter { valid($0) && seen.insert($0).inserted }
+            if !urls.isEmpty { return urls }
+        }
+        guard let text = pasteboard.string(forType: .string) else { return [] }
+        let surrounding = CharacterSet(charactersIn: "<>\"'()[]")
+        return text.split(whereSeparator: { $0.isWhitespace }).compactMap { token in
+            guard let url = URL(string: String(token).trimmingCharacters(in: surrounding)),
+                  valid(url), seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+
+    @objc func openFromClipboard() {
+        let urls = Self.extractWebURLs(from: .general)
+        guard !urls.isEmpty else { NSSound.beep(); return }
+        application(NSApp, open: urls)
+    }
+
+    @objc func openWithPicky(_ pboard: NSPasteboard, userData: String?,
+                             error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = Self.extractWebURLs(from: pboard)
+        guard !urls.isEmpty else {
+            error.pointee = "No http or https URL found." as NSString
+            return
+        }
+        DispatchQueue.main.async { [weak self] in self?.application(NSApp, open: urls) }
     }
 
     private func enqueueForPicker(_ urls: [URL], flags: NSEvent.ModifierFlags, mouse: NSPoint) {
@@ -232,15 +324,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshEnabledBrowsers() {
-        browsers = preferences.enabledBrowsers.map { (url: $0.url, name: $0.name) }
+        browsers = preferences.enabledBrowsers
     }
 
     private func presentPendingPicker() {
-        guard picker == nil, !openingBrowser, !isScanning, !pendingLinks.isEmpty else { return }
+        guard picker == nil, !openingBrowser, !pendingLinks.isEmpty else { return }
         if hasScanned {
             showPendingPicker()
             return
         }
+        guard !isScanning else { return }
         if scansSynchronously {
             preferences.reconcile(with: Self.installedBrowserModels())
             refreshEnabledBrowsers()
@@ -335,8 +428,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         selectedIndex = 0
         sheet.rows.forEach { $0.resetPress(); $0.selected = $0.index == 0 }
         // Private mode is live: it mirrors ⌘, so a ⌘ held since arrival keeps it on until released.
-        sheet.setPrivate(NSEvent.modifierFlags.contains(.command), presenting: true)
         layoutPicker(panel, sheet: sheet, presenting: true)
+        sheet.setModifiers(privateOn: NSEvent.modifierFlags.contains(.command),
+                           alwaysOpenOn: NSEvent.modifierFlags.contains(.option), presenting: true)
         if let row = sheet.rows.first { row.scrollToVisible(row.bounds) }
         activate()
         panel.alphaValue = PickerSpring.reduceMotion ? 1 : 0
@@ -407,22 +501,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func chooseBrowser(_ index: Int, from panel: PickerPanel, privately: Bool = false) {
+    func chooseBrowser(_ index: Int, from panel: PickerPanel, privately: Bool = false, alwaysOpen: Bool = false) {
         guard acceptsInput(from: panel), browsers.indices.contains(index), let sheet = sheet else { return }
         let urls = urlsForPicker(panel)
         guard !urls.isEmpty else { return }
         select(index, from: panel)
         let browser = browsers[index]
-        var mode: PrivateMode?
-        if privately || sheet.isPrivate {
-            mode = Bundle(url: browser.url)?.bundleIdentifier.flatMap(privateMode(for:))
-            if mode == nil {
+        let usePrivate = privately || sheet.isPrivate
+        if usePrivate {
+            if privateMode(for: browser.bundleID) == nil {
                 let message = "\(browser.name) has no private mode — choose another browser."
                 sheet.setError(message, toolTip: message)
                 layoutPicker(panel, sheet: sheet)
                 select(index, from: panel)
                 return
             }
+        }
+        if alwaysOpen && !usePrivate, let first = urls.first,
+           ["http", "https"].contains(first.scheme?.lowercased() ?? ""),
+           let host = first.host, !host.isEmpty {
+            rules.upsertHostRule(host: host, browserID: browser.id)
         }
         openingBrowser = true
         // Start launch now; coordinate its completion with the concurrent dismiss animation.
@@ -450,70 +548,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
-        if let mode = mode {
-            DispatchQueue.global(qos: .userInitiated).async {
-                var opened = 0
-                do {
-                    for url in urls {
-                        switch mode {
-                        case .safariScript:
-                            try Self.openSafariPrivately(url)
-                        case .flag(let flag):
-                            guard let executable = Bundle(url: browser.url)?.executableURL else {
-                                throw CocoaError(.fileNoSuchFile)
-                            }
-                            try Self.launchPrivately(executable, flag: flag, url: url)
-                        }
-                        opened += 1
-                    }
-                    complete(opened, nil)
-                } catch {
-                    complete(opened, error)
-                }
-            }
-        } else {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.allowsRunningApplicationSubstitution = false
-            NSWorkspace.shared.open(urls, withApplicationAt: browser.url,
-                                    configuration: configuration) { _, error in
-                complete(error == nil ? urls.count : 0, error)
-            }
+        launchBrowser(browser, urls: urls, privately: usePrivate) { error in
+            complete(error == nil ? urls.count : 0, error)
         }
         dismiss(panel) { dismissal.leave() }
-    }
-
-    private nonisolated static func launchPrivately(_ executable: URL, flag: String, url: URL) throws {
-        guard url.scheme != nil else { throw URLError(.badURL) }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = privateArguments(flag, for: url)
-        let terminated = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in terminated.signal() }
-        try process.run()
-        // Catch immediate startup failures without waiting for an open browser to quit.
-        if terminated.wait(timeout: .now() + 0.25) == .success,
-           process.terminationStatus != 0 || process.terminationReason != .exit {
-            throw NSError(domain: "com.wainei.picky", code: Int(process.terminationStatus),
-                          userInfo: [NSLocalizedDescriptionKey: "The browser exited during private launch."])
-        }
-    }
-
-    // Runs on a background queue; waits for the script so a failure can restore the picker.
-    private nonisolated static func openSafariPrivately(_ url: URL) throws {
-        guard url.scheme != nil else { throw URLError(.badURL) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = safariPrivateArguments(for: url)
-        let errors = Pipe()
-        process.standardError = errors
-        process.standardOutput = FileHandle.nullDevice
-        try process.run()
-        let detail = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw SafariPrivateError(detail: String(decoding: detail, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines))
-        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -532,10 +570,3 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 }
-
-struct SafariPrivateError: Error {
-    static let message = "Safari needs Accessibility permission for private windows — choose another browser."
-    let detail: String
-}
-
-

@@ -1,15 +1,17 @@
 import AppKit
 import SwiftUI
 
-func makeRulesWindow(rules: RuleStore, preferences: BrowserPreferences) -> NSWindow {
+func makeRulesWindow(rules: RuleStore, preferences: BrowserPreferences, rememberFrame: Bool = true) -> NSWindow {
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: PickyRulesView.size),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = "Picky Rules"
     window.isReleasedWhenClosed = false
     window.contentView = NSHostingView(rootView: PickyRulesView(store: rules, preferences: preferences))
-    let frameName = "Picky Rules"
-    if !window.setFrameUsingName(frameName) { window.center() }
-    window.setFrameAutosaveName(frameName)
+    if rememberFrame {
+        let frameName = "Picky Rules"
+        if !window.setFrameUsingName(frameName) { window.center() }
+        window.setFrameAutosaveName(frameName)
+    }
     window.setContentSize(PickyRulesView.size)
     return window
 }
@@ -37,7 +39,7 @@ private struct TactileIconButtonStyle: ButtonStyle {
 }
 
 private struct PickyRulesView: View {
-    static let size = NSSize(width: 460, height: 540)
+    static let size = NSSize(width: 460, height: 610)
 
     @ObservedObject var store: RuleStore
     @ObservedObject var preferences: BrowserPreferences
@@ -45,6 +47,8 @@ private struct PickyRulesView: View {
     @State private var pattern = ""
     @State private var source = ""
     @State private var browserID = ""
+    @State private var testURLInput = ""
+    @State private var editingRuleID: UUID? = nil
     @State private var error: String?
     @State private var runningApps = Self.currentRunningApps()
 
@@ -58,6 +62,8 @@ private struct PickyRulesView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            urlTester
 
             List {
                 ForEach($store.rules) { $rule in
@@ -99,8 +105,19 @@ private struct PickyRulesView: View {
                         }
                         .opacity(rule.enabled ? 1 : 0.5)
                         .help(summary(rule))
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { edit(rule) }
                         Spacer()
                         Button {
+                            edit(rule)
+                        } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .buttonStyle(TactileIconButtonStyle())
+                        .help("Edit rule")
+                        .accessibilityLabel("Edit rule \(summary(rule))")
+                        Button {
+                            if editingRuleID == rule.id { cancelEdit() }
                             store.rules.removeAll { $0.id == rule.id }
                         } label: {
                             Image(systemName: "trash")
@@ -110,6 +127,10 @@ private struct PickyRulesView: View {
                         .accessibilityLabel("Delete rule \(summary(rule))")
                     }
                     .padding(.vertical, 3)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(rule.id == editingRuleID ? 0.16 : (rule.id == matchedRuleID ? 0.08 : 0)))
+                    )
                 }
                 .onMove { store.rules.move(fromOffsets: $0, toOffset: $1) }
             }
@@ -133,7 +154,7 @@ private struct PickyRulesView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("New rule").font(.headline)
+                Text(editingRuleID == nil ? "New rule" : "Edit rule").font(.headline)
                 Picker("Match", selection: $kind) {
                     Text("Host suffix").tag(Rule.Kind.hostSuffix)
                     Text("Regex").tag(Rule.Kind.regex)
@@ -169,7 +190,11 @@ private struct PickyRulesView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    Button("Add rule", action: add)
+                    if editingRuleID != nil {
+                        Button("Cancel", action: cancelEdit)
+                            .buttonStyle(TactileButtonStyle())
+                    }
+                    Button(editingRuleID == nil ? "Add rule" : "Save", action: saveRule)
                         .buttonStyle(TactileButtonStyle(prominent: true))
                         .keyboardShortcut(.defaultAction)
                         .disabled(preferences.browsers.isEmpty)
@@ -201,6 +226,60 @@ private struct PickyRulesView: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             refreshRunningApps()
         }
+    }
+
+    private var testResult: (parsed: URL, cleaned: URL, matched: Rule?)? {
+        let input = testURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty, !input.contains(where: { $0.isWhitespace }),
+              let parsed = URL(string: input.contains("://") ? input : "https://" + input),
+              let host = parsed.host, !host.isEmpty,
+              let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        let cleaned = LinkHygiene.transform(parsed)
+        return (parsed, cleaned, store.match(cleaned, source: nil))
+    }
+
+    private var matchedRuleID: UUID? { testResult?.matched?.id }
+
+    private var urlTester: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Test a URL (e.g. docs.example.com)…", text: $testURLInput)
+                    .textFieldStyle(.plain)
+                if !testURLInput.isEmpty {
+                    Button { testURLInput = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(TactileIconButtonStyle())
+                    .help("Clear test URL")
+                }
+            }
+            if !testURLInput.isEmpty {
+                HStack(spacing: 4) {
+                    if let result = testResult {
+                        if let matched = result.matched {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("Matches \(patternLabel(matched)) → \(browserName(for: matched.browserID))" + unwrappedHostNote(result))
+                        } else {
+                            Text("No rule matched → Opens picker" + unwrappedHostNote(result))
+                        }
+                    } else {
+                        Text("Enter a valid URL to test.")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+        }
+        .surfaceCard()
+    }
+
+    private func unwrappedHostNote(_ result: (parsed: URL, cleaned: URL, matched: Rule?)) -> String {
+        guard result.cleaned.host != result.parsed.host, let host = result.cleaned.host else { return "" }
+        return " (unwrapped to \(host))"
     }
 
     private func syncBrowserSelection() {
@@ -235,10 +314,10 @@ private struct PickyRulesView: View {
 
     private func browserURL(for bundleID: String) -> URL? {
         preferences.browsers.first { $0.id == bundleID }?.url
-            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: Rule.baseBundleID(for: bundleID))
     }
 
-    private func add() {
+    private func saveRule() {
         if let message = Rule.validate(kind: kind, pattern: pattern) {
             error = message
             return
@@ -252,11 +331,39 @@ private struct PickyRulesView: View {
         }
         let app = source.trimmingCharacters(in: .whitespaces)
         let browser = browserID.isEmpty ? preferences.browsers.first?.id ?? "" : browserID
-        store.rules.append(Rule(kind: kind, pattern: normalized,
-                                sourceBundleID: app.isEmpty ? nil : app, browserID: browser))
+        if let editingRuleID = editingRuleID {
+            guard let index = store.rules.firstIndex(where: { $0.id == editingRuleID }) else {
+                cancelEdit()
+                return
+            }
+            var updated = store.rules[index]
+            updated.kind = kind
+            updated.pattern = normalized
+            updated.sourceBundleID = app.isEmpty ? nil : app
+            updated.browserID = browser
+            store.rules[index] = updated
+        } else {
+            store.rules.append(Rule(kind: kind, pattern: normalized,
+                                    sourceBundleID: app.isEmpty ? nil : app, browserID: browser))
+        }
+        cancelEdit()
+    }
+
+    private func edit(_ rule: Rule) {
+        kind = rule.kind
+        pattern = rule.pattern
+        source = rule.sourceBundleID ?? ""
+        browserID = rule.browserID
+        editingRuleID = rule.id
+        error = nil
+    }
+
+    private func cancelEdit() {
+        editingRuleID = nil
         pattern = ""
         source = ""
         error = nil
+        syncBrowserSelection()
     }
 
     private func patternLabel(_ rule: Rule) -> String {

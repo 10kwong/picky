@@ -101,6 +101,32 @@ if let i = CommandLine.arguments.firstIndex(of: "--settings-snapshot"),
     print("settings snapshot failed")
     exit(2)
 }
+if let i = CommandLine.arguments.firstIndex(of: "--rules-snapshot"),
+   i + 1 < CommandLine.arguments.count {
+    let path = CommandLine.arguments[i + 1]
+    if CommandLine.arguments.contains("--dark") {
+        app.appearance = NSAppearance(named: .darkAqua)
+    } else if CommandLine.arguments.contains("--light") {
+        app.appearance = NSAppearance(named: .aqua)
+    }
+    let preferences = BrowserPreferences()
+    preferences.reconcile(with: AppDelegate.installedBrowserModels())
+    let store = RuleStore()
+    let window = makeRulesWindow(rules: store, preferences: preferences, rememberFrame: false)
+    if let view = window.contentView {
+        view.layoutSubtreeIfNeeded()
+        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]),
+               (try? png.write(to: URL(fileURLWithPath: path))) != nil {
+                print("rules snapshot \(path) \(Int(view.bounds.width))x\(Int(view.bounds.height))")
+                exit(0)
+            }
+        }
+    }
+    print("rules snapshot failed")
+    exit(2)
+}
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"),
    i + 1 < CommandLine.arguments.count {
     // Test hook: render the picker to PNG without screen-recording permission.
@@ -121,6 +147,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"),
     RunLoop.current.run(until: Date().addingTimeInterval(0.8))
     if let sheet = delegate.picker?.contentView as? CommandSheet {
         if CommandLine.arguments.contains("--private") { sheet.setPrivate(true) }
+        if CommandLine.arguments.contains("--always-open") {
+            sheet.setModifiers(privateOn: false, alwaysOpenOn: true)
+        }
         let view = sheet.contentHost
         view.layoutSubtreeIfNeeded()
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -138,6 +167,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"),
 if CommandLine.arguments.contains("--bench-present") {
     let delegate = AppDelegate()
     let urls = [URL(string: "about:blank")!]
+    print("Cache warm at start: \(delegate.cacheWasWarmAtStart)")
+    app.delegate = delegate
     app.finishLaunching()
 
     // Time URL delivery through order-in, including discovery on the first open.

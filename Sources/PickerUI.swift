@@ -13,14 +13,21 @@ class PickerPanel: NSPanel {
     @objc func retryDiscovery() { owner?.retryDiscovery(from: self) }
     @objc func cancel() { owner?.cancelPicker(from: self) }
 
+    private let digitByKeyCode: [UInt16: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9]
+
     override func sendEvent(_ event: NSEvent) {
         guard let owner = owner, owner.acceptsInput(from: self) else { return }
         if event.type == .flagsChanged {
-            owner.sheet?.setPrivate(event.modifierFlags.contains(.command))
+            owner.sheet?.setModifiers(privateOn: event.modifierFlags.contains(.command),
+                                      alwaysOpenOn: event.modifierFlags.contains(.option))
         }
         guard event.type == .keyDown else { super.sendEvent(event); return }
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if flags == .command && key == "v" {
+            if !event.isARepeat { owner.openFromClipboard() }
+            return
+        }
         if flags == .command && key == "c" {
             if !event.isARepeat { owner.copyURLs(from: self) }
             return
@@ -46,9 +53,18 @@ class PickerPanel: NSPanel {
             default:
                 if key == "." || key == "w" {
                     if !event.isARepeat { owner.cancelPicker(from: self) }
-                } else if let number = Int(key) ?? (numberRow ? event.characters(byApplyingModifiers: .shift).flatMap(Int.init) : nil),
+                } else if let number = digitByKeyCode[event.keyCode] ?? Int(key) ?? (numberRow ? event.characters(byApplyingModifiers: .shift).flatMap(Int.init) : nil),
                           (1...9).contains(number) {
                     if !event.isARepeat { owner.chooseBrowser(number - 1, from: self, privately: true) }
+                } else { super.sendEvent(event) }
+            }
+        } else if flags == .option {
+            switch event.keyCode {
+            case 36, 76, 49:
+                if !event.isARepeat { owner.chooseBrowser(owner.selectedIndex, from: self, alwaysOpen: true) }
+            default:
+                if let number = digitByKeyCode[event.keyCode] ?? Int(key), (1...9).contains(number) {
+                    if !event.isARepeat { owner.chooseBrowser(number - 1, from: self, alwaysOpen: true) }
                 } else { super.sendEvent(event) }
             }
         } else if flags == .control, ["n", "j", "p", "k"].contains(key) {
@@ -95,9 +111,11 @@ class PickerPanel: NSPanel {
 
 class BrowserRowView: NSView {
     let index: Int
-    let browser: (url: URL, name: String)
+    let browser: Browser
     let icon = NSImageView()
     let name = label("", 13.5, .medium)
+    let profilePill = NSView()
+    let profileLabel = label("", 10.5, .medium, .controlAccentColor)
     let badge = NSView()
     let digit: NSTextField
     let returnHint = label("↵", 11, .medium, .secondaryLabelColor)
@@ -108,7 +126,7 @@ class BrowserRowView: NSView {
     private var tracking: NSTrackingArea?
     override var mouseDownCanMoveWindow: Bool { false }
 
-    init(browser: (url: URL, name: String), icon image: NSImage, index: Int) {
+    init(browser: Browser, icon image: NSImage, index: Int) {
         self.index = index
         self.browser = browser
         digit = label(index < 9 ? "\(index + 1)" : "↵", 11, .semibold, .secondaryLabelColor)
@@ -118,7 +136,16 @@ class BrowserRowView: NSView {
         layer?.cornerCurve = .continuous
         icon.image = image
         icon.imageScaling = .scaleProportionallyDown
-        name.stringValue = browser.name
+        name.stringValue = browser.baseDisplayName
+        name.lineBreakMode = .byTruncatingTail
+        profilePill.wantsLayer = true
+        profilePill.layer?.cornerRadius = 5
+        profilePill.layer?.cornerCurve = .continuous
+        profilePill.layer?.masksToBounds = true
+        profilePill.isHidden = browser.badgeLabel == nil
+        profileLabel.stringValue = browser.badgeLabel ?? ""
+        profileLabel.lineBreakMode = .byTruncatingTail
+        profilePill.addSubview(profileLabel)
         toolTip = browser.name
         badge.wantsLayer = true
         badge.layer?.cornerRadius = 5
@@ -128,7 +155,7 @@ class BrowserRowView: NSView {
         digit.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         digit.alignment = .center
         badge.addSubview(digit)
-        [icon, name, returnHint, badge].forEach { addSubview($0) }
+        [icon, name, profilePill, returnHint, badge].forEach { addSubview($0) }
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(browser.name)
@@ -161,7 +188,18 @@ class BrowserRowView: NSView {
         badge.frame = badgeWidth > 0 ? NSRect(x: badgeX, y: 11, width: badgeWidth, height: 20) : .zero
         let hintX = badgeX - (showsIconAndHint ? 18 : 0)
         returnHint.frame = showsIconAndHint ? NSRect(x: hintX, y: 13, width: 12, height: 16) : .zero
-        name.frame = NSRect(x: nameX, y: 12, width: max(0, hintX - nameX - min(14, inset + 6)), height: 18)
+        let available = max(0, hintX - nameX - min(14, inset + 6))
+        func fittingWidth(_ field: NSTextField, height: CGFloat) -> CGFloat {
+            ceil(field.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: height)).width)
+        }
+        let pillWidth = profilePill.isHidden ? 0 : min(fittingWidth(profileLabel, height: 15) + 12, available * 0.55)
+        let gap: CGFloat = pillWidth > 0 ? min(6, max(0, available - pillWidth)) : 0
+        let nameWidth = profilePill.isHidden ? available
+            : min(fittingWidth(name, height: 18), max(0, available - pillWidth - gap))
+        name.frame = NSRect(x: nameX, y: 12, width: nameWidth, height: 18)
+        profilePill.frame = NSRect(x: name.frame.maxX + gap, y: 12, width: pillWidth, height: 18)
+        let pillInset = min(6, pillWidth / 2)
+        profileLabel.frame = NSRect(x: pillInset, y: 1.5, width: max(0, pillWidth - 2 * pillInset), height: 15)
     }
 
     func applyColors() {
@@ -176,6 +214,8 @@ class BrowserRowView: NSView {
                 increaseContrast ? 0.28 : (dark ? 0.12 : 0.07)).cgColor
             // Private mode tints the unselected keycaps with the accent; selected ones are already accent-filled.
             let accent = NSColor.controlAccentColor
+            profilePill.layer?.backgroundColor = accent.withAlphaComponent(dark ? 0.22 : 0.12).cgColor
+            profileLabel.textColor = accent
             badge.layer?.backgroundColor = selected ? accent.cgColor : privateMode
                 ? accent.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
                 : NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.045).cgColor
@@ -214,7 +254,8 @@ class BrowserRowView: NSView {
         guard let panel = inputPanel else { return }
         let inside = bounds.contains(convert(event.locationInWindow, from: nil))
         setPressed(false)
-        if inside { panel.owner?.chooseBrowser(index, from: panel, privately: event.modifierFlags.contains(.command)) }
+        if inside { panel.owner?.chooseBrowser(index, from: panel, privately: event.modifierFlags.contains(.command),
+                                             alwaysOpen: event.modifierFlags.contains(.option)) }
     }
 
     private func setPressed(_ value: Bool) {
@@ -243,6 +284,9 @@ class CommandSheet: NSView {
     let link = symbol("link", 13, .secondaryLabelColor)
     let host = label("", 13, .semibold)
     let suffix = label("", 11, .regular, .secondaryLabelColor)
+    let ruleCapsule = NSView()
+    let rulePin = symbol("pin.fill", 9, .systemOrange)
+    let ruleText = label("Always", 11, .semibold, .systemOrange)
     let privateCapsule = NSView()
     let privateLock = symbol("lock.fill", 9, .controlAccentColor)
     let privateText = label("Private", 11, .semibold, .controlAccentColor)
@@ -269,6 +313,12 @@ class CommandSheet: NSView {
     private(set) var rows: [BrowserRowView] = []
     private(set) var hasError = false
     private(set) var isPrivate = false
+    private(set) var isAlwaysOpen = false
+    private var alwaysOpenModifier = false
+    private var hasWebHost: Bool {
+        guard let first = displayedURLs.first else { return false }
+        return ["http", "https"].contains(first.scheme?.lowercased() ?? "") && !(first.host ?? "").isEmpty
+    }
     var heightLimit = CGFloat.greatestFiniteMagnitude {
         didSet { if heightLimit != oldValue { needsLayout = true } }
     }
@@ -346,9 +396,15 @@ class CommandSheet: NSView {
         layer?.borderWidth = 0.5
         updateBackdrop()
         [header, topDivider, errorBanner, scroll, bottomDivider, footer, topHighlight].forEach { contentHost.addSubview($0) }
-        [link, host, suffix, privateCapsule, batch].forEach { header.addSubview($0) }
+        [link, host, suffix, privateCapsule, ruleCapsule, batch].forEach { header.addSubview($0) }
         host.lineBreakMode = .byTruncatingMiddle
         suffix.lineBreakMode = .byTruncatingMiddle
+        ruleCapsule.wantsLayer = true
+        ruleCapsule.layer?.cornerRadius = 10
+        ruleCapsule.layer?.cornerCurve = .continuous
+        ruleCapsule.isHidden = true
+        ruleCapsule.addSubview(rulePin)
+        ruleCapsule.addSubview(ruleText)
         privateCapsule.wantsLayer = true
         privateCapsule.layer?.cornerRadius = 10
         privateCapsule.layer?.cornerCurve = .continuous
@@ -409,7 +465,7 @@ class CommandSheet: NSView {
 
     func applyAppearance() { configureGlass() }
 
-    func updateBrowsers(_ browsers: [(url: URL, name: String)]) {
+    func updateBrowsers(_ browsers: [Browser]) {
         guard !rows.elementsEqual(browsers, by: { $0.browser == $1 }) else { return }
         rows.forEach { $0.removeFromSuperview() }
         rows = browsers.enumerated().map { index, browser in
@@ -523,6 +579,7 @@ class CommandSheet: NSView {
             topHighlight.wantsLayer = true
             topHighlight.layer?.backgroundColor = NSColor.white.withAlphaComponent(dark ? 0.16 : 0.45).cgColor
             batch.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
+            ruleCapsule.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
             privateCapsule.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(dark ? 0.22 : 0.14).cgColor
             errorBanner.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(dark ? 0.20 : 0.13).cgColor
         }
@@ -538,18 +595,28 @@ class CommandSheet: NSView {
         if urlsChanged {
             displayedURLs = urls
             updateURLLabels(urls)
+            setModifiers(privateOn: isPrivate, alwaysOpenOn: alwaysOpenModifier, presenting: presenting)
         }
         if !needsLayout { layoutHeader() }
     }
 
-    /// Live private mode (⌘ held). Touches only the header, footer hint, and keycaps; the height never changes.
     func setPrivate(_ on: Bool, presenting: Bool = false) {
-        guard on != isPrivate || presenting else { return }
-        isPrivate = on
-        privateCapsule.isHidden = !on
-        openHint.setAttributedText(on ? Self.privateOpenHint : Self.defaultOpenHint, kern: 0.12)
-        openHint.textColor = on ? .controlAccentColor : .tertiaryLabelColor
-        rows.forEach { $0.privateMode = on }
+        setModifiers(privateOn: on, alwaysOpenOn: isAlwaysOpen, presenting: presenting)
+    }
+
+    func setModifiers(privateOn: Bool, alwaysOpenOn: Bool, presenting: Bool = false) {
+        alwaysOpenModifier = alwaysOpenOn
+        let effectiveAlways = !privateOn && alwaysOpenOn && hasWebHost
+        guard privateOn != isPrivate || effectiveAlways != isAlwaysOpen || presenting else { return }
+        isPrivate = privateOn
+        isAlwaysOpen = effectiveAlways
+        privateCapsule.isHidden = !privateOn
+        ruleCapsule.isHidden = !effectiveAlways
+        let hint = privateOn ? Self.privateOpenHint
+            : effectiveAlways ? "⌥ Always open host · ↵ Open" : Self.defaultOpenHint
+        openHint.setAttributedText(hint, kern: 0.12)
+        openHint.textColor = privateOn ? .controlAccentColor : effectiveAlways ? .systemOrange : .tertiaryLabelColor
+        rows.forEach { $0.privateMode = privateOn }
         if !needsLayout { layoutHeader() }
     }
 
@@ -605,10 +672,13 @@ class CommandSheet: NSView {
         batchText.frame = NSRect(x: pillInset, y: (pillHeight - pillTextHeight) / 2,
                                 width: width - 2 * pillInset, height: pillTextHeight)
         let textWidth = max(0, (batch.isHidden ? right : batch.frame.minX - 8) - textX)
+        let activeCapsule = isPrivate ? privateCapsule : ruleCapsule
+        let activeIcon = isPrivate ? privateLock : rulePin
+        let activeText = isPrivate ? privateText : ruleText
         let lockWidth: CGFloat = 10
-        let idealCapsuleWidth = fittingWidth(privateText, height: pillTextHeight) + lockWidth + 3 + 2 * 7
+        let idealCapsuleWidth = fittingWidth(activeText, height: pillTextHeight) + lockWidth + 3 + 2 * 7
         let minHostWidth = min(40, textWidth * 0.4)
-        let capsuleWidth = privateCapsule.isHidden ? 0
+        let capsuleWidth = activeCapsule.isHidden ? 0
             : min(idealCapsuleWidth, max(0, textWidth - minHostWidth - 6))
         let capsuleGap: CGFloat = capsuleWidth > 0 ? min(6, max(0, textWidth - capsuleWidth)) : 0
         let hostHeight = min(17, height)
@@ -617,14 +687,16 @@ class CommandSheet: NSView {
         let showsSuffix = !suffix.isHidden && height >= 34
         host.frame = NSRect(x: textX, y: showsSuffix ? (height - 34) / 2 + 18 : (height - hostHeight) / 2,
                             width: hostWidth, height: hostHeight)
-        privateCapsule.frame = NSRect(x: host.frame.maxX + capsuleGap, y: host.frame.midY - pillHeight / 2,
+        privateCapsule.frame = .zero
+        ruleCapsule.frame = .zero
+        activeCapsule.frame = NSRect(x: host.frame.maxX + capsuleGap, y: host.frame.midY - pillHeight / 2,
                                       width: capsuleWidth, height: pillHeight)
         let capsuleInset = min(7, capsuleWidth / 2)
         let lockHeight = min(12, pillHeight)
-        privateLock.frame = NSRect(x: capsuleInset, y: (pillHeight - lockHeight) / 2,
+        activeIcon.frame = NSRect(x: capsuleInset, y: (pillHeight - lockHeight) / 2,
                                    width: max(0, min(lockWidth, capsuleWidth - 2 * capsuleInset)), height: lockHeight)
-        let privateTextX = privateLock.frame.maxX + 3
-        privateText.frame = NSRect(x: privateTextX, y: (pillHeight - pillTextHeight) / 2,
+        let privateTextX = activeIcon.frame.maxX + 3
+        activeText.frame = NSRect(x: privateTextX, y: (pillHeight - pillTextHeight) / 2,
                                    width: max(0, capsuleWidth - capsuleInset - privateTextX), height: pillTextHeight)
         suffix.frame = showsSuffix ? NSRect(x: textX, y: (height - 34) / 2 + 2, width: textWidth, height: 14) : .zero
         if let opacity = batchPopOpacity {

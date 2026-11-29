@@ -1,12 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct Browser: Identifiable, Equatable {
-    let id: String
-    let url: URL
-    let name: String
-}
-
 final class BrowserPreferences: ObservableObject {
     @Published private(set) var browsers: [Browser] = []
     @Published private(set) var disabledBrowsers: Set<String> = []
@@ -38,24 +32,54 @@ final class BrowserPreferences: ObservableObject {
         browsers.filter { !disabledBrowsers.contains($0.id) }
     }
 
+    func browser(for id: String) -> Browser? { browsers.first { $0.id == id } }
+
+    func loadCached() -> Bool {
+        guard let data = defaults.data(forKey: "cachedBrowsers"),
+              let cached = try? JSONDecoder().decode([Browser].self, from: data) else { return false }
+        let valid = cached.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        guard !valid.isEmpty else { return false }
+        reconcile(with: valid, persistCache: false)
+        return true
+    }
+
     func reconcile(with installed: [Browser]) {
-        let byID = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
-        // Default pecking order: Safari, Edge, Brave, Chrome, Opera, then everything else by name.
+        reconcile(with: installed, persistCache: true)
+    }
+
+    private func reconcile(with installed: [Browser], persistCache: Bool) {
+        if persistCache, let data = try? JSONEncoder().encode(installed),
+           defaults.data(forKey: "cachedBrowsers") != data {
+            defaults.set(data, forKey: "cachedBrowsers")
+        }
+        let byID = Dictionary(installed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let preferred = ["com.apple.Safari", "com.microsoft.edgemac",
                          "com.brave.Browser", "com.google.Chrome", "com.operasoftware.Opera"]
-        let orderedDefaults = preferred.compactMap { byID[$0] }
-            + installed.filter { !preferred.contains($0.id) }
+        var orderedDefaults: [Browser] = []
+        for bundleID in preferred {
+            let matches = installed.filter { !$0.isNonBrowser && $0.bundleID == bundleID }
+            orderedDefaults.append(contentsOf: matches.filter { $0.profile == nil })
+            orderedDefaults.append(contentsOf: matches.filter { $0.profile != nil })
+        }
+        orderedDefaults.append(contentsOf: installed.filter { !$0.isNonBrowser && !preferred.contains($0.bundleID) })
+        orderedDefaults.append(contentsOf: installed.filter { $0.isNonBrowser })
         defaultOrder = orderedDefaults
+        let explicitlyEnabled = Set(defaults.stringArray(forKey: "explicitlyEnabledBrowsers") ?? [])
         var seen = Set<String>()
         let savedOrder = defaults.stringArray(forKey: "browserOrder") ?? []
-        let seeds = savedOrder.isEmpty ? orderedDefaults.map(\.id) : savedOrder + installed.map(\.id)
-        let order = seeds.compactMap { id in
+        let seeds = savedOrder + orderedDefaults.map(\.id)
+        let discoveredOrder = seeds.compactMap { id in
             byID[id].flatMap { seen.insert(id).inserted ? $0 : nil }
         }
+        let order = discoveredOrder.filter { !$0.isNonBrowser } + discoveredOrder.filter { $0.isNonBrowser }
         saveOrder(order)
 
         let savedDisabled = defaults.stringArray(forKey: "disabledBrowsers") ?? []
-        saveDisabled(Set(savedDisabled.filter { byID[$0] != nil }))
+        var disabled = Set(savedDisabled.filter { byID[$0] != nil })
+        for browser in installed where browser.isNonBrowser && !explicitlyEnabled.contains(browser.id) {
+            disabled.insert(browser.id)
+        }
+        saveDisabled(disabled)
     }
 
     func move(from offsets: IndexSet, to destination: Int) {
@@ -67,6 +91,12 @@ final class BrowserPreferences: ObservableObject {
     func resetOrder() { saveOrder(defaultOrder) }
 
     func setEnabled(_ enabled: Bool, for id: String) {
+        if browser(for: id)?.isNonBrowser == true {
+            var explicitlyEnabled = Set(defaults.stringArray(forKey: "explicitlyEnabledBrowsers") ?? [])
+            if enabled { explicitlyEnabled.insert(id) }
+            else { explicitlyEnabled.remove(id) }
+            defaults.set(explicitlyEnabled.sorted(), forKey: "explicitlyEnabledBrowsers")
+        }
         var disabled = disabledBrowsers
         if enabled { disabled.remove(id) }
         else { disabled.insert(id) }
@@ -91,12 +121,14 @@ final class BrowserPreferences: ObservableObject {
 }
 
 func makeSettingsWindow(preferences: BrowserPreferences, rememberFrame: Bool = true,
-                        openRules: @escaping () -> Void = {}) -> NSWindow {
+                        openRules: @escaping () -> Void = {},
+                        openClipboard: @escaping () -> Void = {}) -> NSWindow {
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: PickySettingsView.size),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = "Picky Settings"
     window.isReleasedWhenClosed = false
-    window.contentView = NSHostingView(rootView: PickySettingsView(preferences: preferences, openRules: openRules))
+    window.contentView = NSHostingView(rootView: PickySettingsView(preferences: preferences, openRules: openRules,
+                                                                openClipboard: openClipboard))
     if rememberFrame {
         let frameName = "Picky Settings"
         if !window.setFrameUsingName(frameName) { window.center() }
@@ -195,7 +227,7 @@ private struct DefaultBrowserStatus: Equatable {
 }
 
 private struct PickySettingsView: View {
-    static let size = NSSize(width: 440, height: 610)
+    static let size = NSSize(width: 440, height: 650)
     static var appIcon: NSImage {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let image = NSImage(contentsOf: url) { return image }
@@ -204,6 +236,8 @@ private struct PickySettingsView: View {
 
     @ObservedObject var preferences: BrowserPreferences
     let openRules: () -> Void
+    let openClipboard: () -> Void
+    @AppStorage("unwrapRedirects") private var unwrapRedirects = true
     @AppStorage("stripTracking") private var stripTracking = true
     @AppStorage("forceHTTPS") private var forceHTTPS = false
     @State private var defaultStatus = DefaultBrowserStatus.current()
@@ -293,9 +327,18 @@ private struct PickySettingsView: View {
                                     .resizable()
                                     .frame(width: 20, height: 20)
                                     .accessibilityHidden(true)
-                                Text(browser.name)
+                                Text(browser.baseDisplayName)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
+                                if let badge = browser.badgeLabel {
+                                    Text(badge)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .lineLimit(1)
+                                }
                                 Spacer(minLength: 6)
                                 if let number = shortcutNumbers[browser.id] {
                                     Text("\(number)")
@@ -339,11 +382,14 @@ private struct PickySettingsView: View {
                 }
 
                 HStack(alignment: .center, spacing: 8) {
-                    Text("Drag to reorder. Turn off to hide from picker.")
+                    Text("Drag to reorder or toggle off.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
+                    Button("Open clipboard", action: openClipboard)
+                        .buttonStyle(TactileButtonStyle())
+                        .controlSize(.small)
                     Button("Rules…", action: openRules)
                         .buttonStyle(TactileButtonStyle())
                         .controlSize(.small)
@@ -352,6 +398,8 @@ private struct PickySettingsView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("Links").font(.headline)
+                linkSwitch("Unwrap redirect links",
+                           detail: "Extracts target URLs from Google, SafeLinks, Facebook and similar wrappers.", isOn: $unwrapRedirects)
                 linkSwitch("Strip tracking parameters",
                            detail: "Removes utm_*, fbclid, gclid and similar before opening.", isOn: $stripTracking)
                 linkSwitch("Force HTTPS", detail: "Opens http:// links as https://.", isOn: $forceHTTPS)

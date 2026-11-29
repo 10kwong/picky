@@ -12,17 +12,25 @@ enum LinkHygiene {
     static let trackingPrefixes = ["utm_", "mtm_", "piwik_"]
 
     static var stripTracking: Bool { UserDefaults.standard.object(forKey: "stripTracking") as? Bool ?? true }
+    static var unwrapRedirects: Bool { UserDefaults.standard.object(forKey: "unwrapRedirects") as? Bool ?? true }
     static var forceHTTPS: Bool { UserDefaults.standard.object(forKey: "forceHTTPS") as? Bool ?? false }
 
     /// Applies the saved Links settings. Called once per link, when it arrives.
     static func transform(_ url: URL) -> URL {
-        transform(url, stripTracking: stripTracking, forceHTTPS: forceHTTPS)
+        transform(url, stripTracking: stripTracking, forceHTTPS: forceHTTPS, unwrapRedirects: unwrapRedirects)
     }
 
-    static func transform(_ url: URL, stripTracking: Bool, forceHTTPS: Bool) -> URL {
-        let scheme = url.scheme?.lowercased()
+    static func transform(_ url: URL, stripTracking: Bool, forceHTTPS: Bool, unwrapRedirects: Bool = true) -> URL {
+        var current = url
+        if unwrapRedirects {
+            for _ in 0..<3 {
+                guard let next = unwrapOnce(current) else { break }
+                current = next
+            }
+        }
+        let scheme = current.scheme?.lowercased()
         guard scheme == "http" || scheme == "https",
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+              var components = URLComponents(url: current, resolvingAgainstBaseURL: false) else { return url }
         var changed = false
         if stripTracking, let query = components.percentEncodedQuery {
             // Work on the encoded query so the parameters we keep stay byte-for-byte identical.
@@ -38,7 +46,48 @@ enum LinkHygiene {
             if components.port == 80 { components.port = nil }
             changed = true
         }
-        return changed ? components.url ?? url : url
+        let result = changed ? components.url ?? current : current
+        return result == url ? url : result
+    }
+
+    private static func unwrapOnce(_ current: URL) -> URL? {
+        guard let components = URLComponents(url: current, resolvingAgainstBaseURL: false),
+              let host = components.host?.lowercased() else { return nil }
+        let path = components.path.lowercased()
+        let parameters: [String]
+        if host == "safelinks.protection.outlook.com" || host.hasSuffix(".safelinks.protection.outlook.com") {
+            parameters = ["url"]
+        } else if ["l.facebook.com", "lm.facebook.com", "l.messenger.com", "l.instagram.com"].contains(host) {
+            parameters = ["u"]
+        } else if (host == "google.com" || host == "www.google.com" || host.hasPrefix("www.google.")
+                    || host.hasPrefix("google.")) && path == "/url" {
+            parameters = ["q", "url"]
+        } else if ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) && path == "/redirect" {
+            parameters = ["q"]
+        } else if host == "slack-redir.net" && path == "/link" {
+            parameters = ["url"]
+        } else if host == "out.reddit.com" {
+            parameters = ["url"]
+        } else if host == "steamcommunity.com" && path.hasPrefix("/linkfilter") {
+            parameters = ["u", "url"]
+        } else if host == "weixin110.qq.com" && path.contains("newredirectconfirmcgi") {
+            parameters = ["url"]
+        } else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        for parameter in parameters {
+            for item in items where item.name == parameter {
+                guard let value = item.value, let target = URL(string: value),
+                      let targetComponents = URLComponents(url: target, resolvingAgainstBaseURL: false),
+                      let scheme = targetComponents.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      let targetHost = targetComponents.host, !targetHost.isEmpty,
+                      target != current else { continue }
+                return target
+            }
+        }
+        return nil
     }
 
     private static func isTracking(_ encodedName: String) -> Bool {
@@ -61,6 +110,10 @@ struct Rule: Codable, Identifiable, Equatable {
 
     private static let regexCacheLock = NSLock()
     private static var regexCache: [String: NSRegularExpression] = [:]
+
+    static func baseBundleID(for targetID: String) -> String {
+        targetID.components(separatedBy: "#").first ?? targetID
+    }
 
     /// Normalizes user-entered or pasted host suffix patterns (including pasted HTTP/HTTPS URLs).
     static func normalizeHostSuffix(_ raw: String) -> String {
@@ -163,7 +216,25 @@ final class RuleStore: ObservableObject {
 
     /// The installed browser a link should open in without the picker, or nil for the picker.
     func browserURL(for url: URL, source: String?) -> URL? {
-        match(url, source: source).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.browserID) }
+        match(url, source: source).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: Rule.baseBundleID(for: $0.browserID)) }
+    }
+
+    func upsertHostRule(host: String, browserID: String) {
+        let normalized = Rule.normalizeHostSuffix(host)
+        guard !normalized.isEmpty, Rule.validate(kind: .hostSuffix, pattern: normalized) == nil else { return }
+        var updated = rules
+        if let index = updated.firstIndex(where: {
+            $0.kind == .hostSuffix && $0.pattern.lowercased() == normalized && $0.sourceBundleID == nil
+        }) {
+            var rule = updated.remove(at: index)
+            rule.browserID = browserID
+            rule.enabled = true
+            updated.insert(rule, at: 0)
+        } else {
+            updated.insert(Rule(kind: .hostSuffix, pattern: normalized, sourceBundleID: nil,
+                                browserID: browserID, enabled: true), at: 0)
+        }
+        rules = updated
     }
 
     private func save() {
@@ -185,7 +256,11 @@ func appName(forBundleID id: String) -> String {
     AppNameCache.lock.unlock()
 
     let resolved: String
-    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+    if let separator = id.firstIndex(of: "#") {
+        let baseID = Rule.baseBundleID(for: id)
+        let suffix = String(id[id.index(after: separator)...])
+        resolved = "\(appName(forBundleID: baseID)) · \(suffix)"
+    } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
         let bundle = Bundle(url: url)
         resolved = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
